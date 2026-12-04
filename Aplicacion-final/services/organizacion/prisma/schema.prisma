@@ -1,0 +1,317 @@
+// Quality360 · Organización y seguimiento
+//
+// Modelo según el modelo de datos de Quality360 (modelo ER y lógico, D23–D27 en
+// docs/arquitectura/decisiones-mvp.md), el informe (pp. 6-7, D9) y el backlog
+// (docs/backlog/historias-quality360.md). Los nombres físicos de tablas y columnas
+// siguen el modelo de datos; los campos de Prisma conservan los nombres del código.
+//
+// Las tablas viven en el esquema `organizacion` de Postgres (ver infrastructure/db/001_esquemas_roles.sql):
+// la conexión se hace SIEMPRE con el rol `svc_organizacion`, cuya DATABASE_URL
+// debe incluir `?schema=organizacion` para que Prisma cree y use ese esquema
+// (el rol no tiene privilegios en `public`).
+//
+// Sin claves foráneas hacia otro esquema (regla no negociable 3): todas las
+// relaciones de este archivo son dentro de `organizacion`.
+
+// `output` local (no hoisted): en un monorepo con npm workspaces, `prisma
+// generate` sin `output` escribe en el `node_modules/@prisma/client` de la
+// RAÍZ, compartido entre servicios — el último `generate` que corre pisa el
+// de los demás. Cada servicio genera el suyo en su propio `node_modules`.
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Prioridad de una HDU (comun.v1.yaml#/components/schemas/PrioridadHdu).
+enum PrioridadHdu {
+  BAJA
+  MEDIA
+  ALTA
+  CRITICA
+}
+
+/// Estados de HDU y transiciones permitidas (D10).
+enum EstadoHdu {
+  PENDIENTE
+  DISENO_PRUEBAS
+  EN_EJECUCION
+  PENDIENTE_CIERRE
+  CERRADA
+}
+
+/// Quién ejecutó un cambio: un usuario o el servicio de carga semilla
+/// (comun.v1.yaml#/components/schemas/Actor).
+enum TipoActor {
+  USUARIO
+  SERVICIO
+}
+
+enum EntidadAuditoria {
+  USUARIO
+  SUPERVISION
+  HDU
+  EXPORTACION
+}
+
+enum AccionAuditoria {
+  CREAR_USUARIO
+  ACTUALIZAR_USUARIO
+  ACTIVAR_USUARIO
+  DESACTIVAR_USUARIO
+  CAMBIAR_ROL
+  ASIGNAR_SUPERVISOR
+  CAMBIAR_SUPERVISOR
+  CREAR_HDU
+  CAMBIAR_ESTADO_HDU
+  ASIGNAR_ANALISTA
+  REASIGNAR_ANALISTA
+  /// Solo en registros anteriores a D208 (retiro del rol Líder QA): ya no se genera.
+  ASIGNAR_CELULAS_LIDER
+  EXPORTAR
+  REASIGNAR_QE_RESPONSABLE
+  ACTUALIZAR_HDU
+}
+
+/// Rol (modelo de datos: Rol). Catálogo cerrado que carga la migración
+/// 20261012000000_modelo_datos; `nombre` es uno de comun.v1.yaml#/Rol.
+model Rol {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @map("id_rol") @db.Uuid
+  nombre      String  @unique @db.VarChar(30)
+  descripcion String? @db.VarChar(150)
+
+  usuarios Usuario[]
+
+  @@map("rol")
+}
+
+/// Usuario (modelo de datos: Usuario). `id_usuario` = sub de Supabase Auth.
+/// `actualizado_en` es una extensión del modelo para la auditoría.
+model Usuario {
+  id            String   @id @map("id_usuario") @db.Uuid
+  nombre        String   @db.VarChar(120)
+  correo        String   @unique @map("email") @db.VarChar(150)
+  activo        Boolean  @default(true)
+  creadoEn      DateTime @default(now()) @map("fecha_creacion") @db.Timestamptz(6)
+  rolId         String   @map("id_rol") @db.Uuid
+  actualizadoEn DateTime @updatedAt @map("actualizado_en") @db.Timestamptz(6)
+
+  rol                       Rol           @relation(fields: [rolId], references: [id])
+  supervisionesComoQe       Supervision[] @relation("SupervisionQe")
+  supervisionesComoAnalista Supervision[] @relation("SupervisionAnalista")
+  hduComoQeResponsable      Hdu[]         @relation("HduQeResponsable")
+  hduComoAnalista           Hdu[]         @relation("HduAnalista")
+
+  @@index([rolId])
+  @@map("usuario")
+}
+
+/// Supervision (modelo de datos: Supervision). El supervisor es el QE y el
+/// supervisado, el analista. Índice único parcial sobre id_supervisado WHERE
+/// fecha_hasta IS NULL (máximo un QE vigente por analista; ver migraciones:
+/// Prisma no expresa índices parciales). Las fechas son timestamptz y no DATE
+/// para conservar el orden del historial; motivo y actor_* son extensiones
+/// del modelo que exigen E1-F10 y E1-B12.
+model Supervision {
+  id          String    @id @default(uuid()) @map("id_supervision") @db.Uuid
+  desde       DateTime  @default(now()) @map("fecha_desde") @db.Timestamptz(6)
+  hasta       DateTime? @map("fecha_hasta") @db.Timestamptz(6)
+  qeId        String    @map("id_supervisor") @db.Uuid
+  analistaId  String    @map("id_supervisado") @db.Uuid
+  motivo      String?
+  /// Quién registró ESTA relación (comun.v1.yaml#/RelacionSupervision.registradoPor).
+  actorTipo   TipoActor @map("actor_tipo")
+  actorId     String    @map("actor_id")
+  actorNombre String    @map("actor_nombre")
+
+  qe       Usuario @relation("SupervisionQe", fields: [qeId], references: [id])
+  analista Usuario @relation("SupervisionAnalista", fields: [analistaId], references: [id])
+
+  @@index([qeId])
+  @@index([analistaId])
+  @@index([analistaId, hasta])
+  @@map("supervision")
+}
+
+/// Celula (modelo de datos: Celula).
+model Celula {
+  id          String  @id @default(uuid()) @map("id_celula") @db.Uuid
+  nombre      String  @unique @db.VarChar(100)
+  descripcion String? @db.VarChar(250)
+  activo      Boolean @default(true)
+
+  sprints Sprint[]
+  hdus    Hdu[]
+
+  @@map("celula")
+}
+
+/// Estado del sprint (modelo de datos: Sprint.estado).
+enum EstadoSprint {
+  PLANIFICADO
+  EN_CURSO
+  CERRADO
+}
+
+/// Sprint (modelo de datos: Sprint). Pertenece a una célula; la regla «el
+/// sprint de una HU es de su misma célula» aún no se exige porque el backlog
+/// no la pide y la semilla comparte sprints entre células.
+model Sprint {
+  id       String       @id @default(uuid()) @map("id_sprint") @db.Uuid
+  nombre   String       @unique @db.VarChar(100)
+  inicio   DateTime     @map("fecha_inicio") @db.Date
+  fin      DateTime     @map("fecha_fin") @db.Date
+  estado   EstadoSprint @default(PLANIFICADO)
+  celulaId String       @map("id_celula") @db.Uuid
+
+  celula          Celula           @relation(fields: [celulaId], references: [id])
+  historiaSprints HistoriaSprint[]
+
+  @@index([celulaId])
+  @@map("sprint")
+}
+
+/// HistoriaUsuario (modelo de datos: HistoriaUsuario). El sprint vive en
+/// HistoriaSprint. Extensiones del modelo que exige E2: codigo_normalizado
+/// (unicidad sin distinguir mayúsculas), qe_responsable_id, analista_id,
+/// estado_actualizado_en y creado_por_*. `prioridad` es obligatoria porque
+/// E2-B01 la exige al crear.
+model Hdu {
+  id                  String       @id @default(uuid()) @map("id_historia") @db.Uuid
+  codigo              String       @db.VarChar(50)
+  codigoNormalizado   String       @unique @map("codigo_normalizado")
+  titulo              String       @db.VarChar(200)
+  descripcion         String?      @db.VarChar(1000)
+  estado              EstadoHdu    @default(PENDIENTE)
+  prioridad           PrioridadHdu
+  creadoEn            DateTime     @default(now()) @map("fecha_creacion") @db.Timestamptz(6)
+  celulaId            String       @map("id_celula") @db.Uuid
+  qeResponsableId     String       @map("qe_responsable_id") @db.Uuid
+  analistaId          String?      @map("analista_id") @db.Uuid
+  estadoActualizadoEn DateTime     @default(now()) @map("estado_actualizado_en") @db.Timestamptz(6)
+  creadoPorTipo       TipoActor    @map("creado_por_tipo")
+  creadoPorId         String       @map("creado_por_id")
+  creadoPorNombre     String       @map("creado_por_nombre")
+  /// E5 (D97, D124): `MANUAL` (las de E2 y la semilla), `JIRA`, `CSV` o `JSON`. CHECK
+  /// `historia_usuario_origen_ck` y `historia_usuario_externa_ck` en la migración
+  /// 20261029000000_e5_origen_hdu; `clave_externa` y `url_externa` solo con origen `JIRA`.
+  origen              String       @default("MANUAL") @db.VarChar(10)
+  claveExterna        String?      @map("clave_externa") @db.VarChar(60)
+  urlExterna          String?      @map("url_externa") @db.VarChar(300)
+
+  celula               Celula                    @relation(fields: [celulaId], references: [id])
+  qeResponsable        Usuario                   @relation("HduQeResponsable", fields: [qeResponsableId], references: [id])
+  analista             Usuario?                  @relation("HduAnalista", fields: [analistaId], references: [id])
+  historiaSprints      HistoriaSprint[]
+  historialEstado      HduHistorialEstado[]
+  historialAsignacion  HduHistorialAsignacion[]
+  historialResponsable HduHistorialResponsable[]
+
+  @@index([celulaId])
+  @@index([qeResponsableId])
+  @@index([analistaId])
+  @@index([estado])
+  @@map("historia_usuario")
+}
+
+/// HistoriaSprint (modelo de datos: HistoriaSprint). El sprint vigente de una
+/// HU es la fila con fecha_retiro nula (índice único parcial en la migración).
+/// id_sprint es opcional como en el modelo; el servicio siempre lo informa.
+model HistoriaSprint {
+  id              String    @id @default(uuid()) @map("id_historia_sprint") @db.Uuid
+  fechaAsignacion DateTime  @default(dbgenerated("CURRENT_DATE")) @map("fecha_asignacion") @db.Date
+  fechaRetiro     DateTime? @map("fecha_retiro") @db.Date
+  hduId           String    @map("id_historia") @db.Uuid
+  sprintId        String?   @map("id_sprint") @db.Uuid
+
+  hdu    Hdu     @relation(fields: [hduId], references: [id])
+  sprint Sprint? @relation(fields: [sprintId], references: [id])
+
+  @@index([hduId])
+  @@index([sprintId])
+  @@map("historia_sprint")
+}
+
+/// hdu_historial_estado(hdu_id, estado_anterior, estado_nuevo, actor_id, fecha).
+/// `estado_anterior` nulo no se persiste aquí: el evento de creación
+/// (PENDIENTE) se sintetiza desde `hdu.creadoEn`/`creadoPor` al leer el
+/// historial (comun.v1.yaml: "El primero es la creación").
+model HduHistorialEstado {
+  id             String    @id @default(uuid()) @db.Uuid
+  hduId          String    @map("hdu_id") @db.Uuid
+  estadoAnterior EstadoHdu @map("estado_anterior")
+  estadoNuevo    EstadoHdu @map("estado_nuevo")
+  actorTipo      TipoActor @map("actor_tipo")
+  actorId        String    @map("actor_id")
+  actorNombre    String    @map("actor_nombre")
+  fecha          DateTime  @default(now()) @db.Timestamptz(6)
+
+  hdu Hdu @relation(fields: [hduId], references: [id])
+
+  @@index([hduId])
+  @@map("hdu_historial_estado")
+}
+
+/// hdu_historial_asignacion(hdu_id, analista_anterior, analista_nuevo, motivo,
+/// actor_id, fecha).
+model HduHistorialAsignacion {
+  id                 String    @id @default(uuid()) @db.Uuid
+  hduId              String    @map("hdu_id") @db.Uuid
+  analistaAnteriorId String?   @map("analista_anterior_id") @db.Uuid
+  analistaNuevoId    String    @map("analista_nuevo_id") @db.Uuid
+  motivo             String?
+  actorTipo          TipoActor @map("actor_tipo")
+  actorId            String    @map("actor_id")
+  actorNombre        String    @map("actor_nombre")
+  fecha              DateTime  @default(now()) @db.Timestamptz(6)
+
+  hdu Hdu @relation(fields: [hduId], references: [id])
+
+  @@index([hduId])
+  @@map("hdu_historial_asignacion")
+}
+
+/// Reasignación del QE responsable de una HDU (D54): QE anterior y nuevo, motivo y actor.
+model HduHistorialResponsable {
+  id           String    @id @default(uuid()) @db.Uuid
+  hduId        String    @map("hdu_id") @db.Uuid
+  qeAnteriorId String    @map("qe_anterior_id") @db.Uuid
+  qeNuevoId    String    @map("qe_nuevo_id") @db.Uuid
+  motivo       String
+  actorTipo    TipoActor @map("actor_tipo")
+  actorId      String    @map("actor_id")
+  actorNombre  String    @map("actor_nombre")
+  fecha        DateTime  @default(now()) @db.Timestamptz(6)
+
+  hdu Hdu @relation(fields: [hduId], references: [id])
+
+  @@index([hduId])
+  @@map("hdu_historial_responsable")
+}
+
+/// auditoria(id, actor_id, entidad, entidad_id, accion, antes jsonb,
+/// despues jsonb, fecha). Toda escritura se audita en la misma transacción
+/// (E1-B12, E2-B04).
+model Auditoria {
+  id          String           @id @default(uuid()) @db.Uuid
+  actorTipo   TipoActor        @map("actor_tipo")
+  actorId     String           @map("actor_id")
+  actorNombre String           @map("actor_nombre")
+  entidad     EntidadAuditoria
+  entidadId   String           @map("entidad_id") @db.Uuid
+  accion      AccionAuditoria
+  antes       Json?
+  despues     Json?
+  motivo      String?
+  fecha       DateTime         @default(now()) @db.Timestamptz(6)
+
+  @@index([entidad, entidadId])
+  @@index([fecha])
+  @@index([actorId, fecha], map: "auditoria_actor_fecha_idx")
+  @@index([accion, fecha], map: "auditoria_accion_fecha_idx")
+  @@map("auditoria")
+}

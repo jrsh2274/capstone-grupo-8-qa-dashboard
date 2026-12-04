@@ -1,0 +1,116 @@
+/* Tokens de color y tipografía rescatados del prototipo (src/ raíz). */
+:root {
+  /* D209: la misma familia de la pantalla de acceso en todo el portal (cargada en main.tsx). */
+  --q360-font-family: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+
+  /* Marca (logo): «Quality» en azul marino y «360» en azul. Ambos >= 4.5:1 sobre blanco. */
+  --q360-color-marca: #0b2559;
+  --q360-color-marca-360: #1565c0;
+
+  /* Elevación sutil de paneles y barra superior */
+  --q360-sombra-suave: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --q360-sombra-barra: 0 1px 3px rgba(16, 24, 40, 0.08);
+
+  /* Fondo y superficie */
+  --q360-color-fondo: #f4f6f8;
+  --q360-color-superficie: #ffffff;
+  --q360-color-superficie-sutil: #f8fafc;
+  --q360-color-borde: #e2e7ee;
+  --q360-color-borde-fuerte: #cfd6df;
+
+  /* Texto */
+  --q360-color-texto: #172033;
+  /* DEF-06: #566174 da >= 5.7:1 sobre el fondo #f4f6f8 y >= 6:1 sobre blanco (antes #687386, 4.42:1). */
+  --q360-color-texto-secundario: #566174;
+  --q360-color-texto-terciario: #465267;
+
+  /* Marca / acento */
+  --q360-color-acento: #2563eb;
+  --q360-color-acento-hover: #1d4ed8;
+  --q360-color-acento-suave: #eef4ff;
+  --q360-color-acento-suave-borde: #cddcff;
+
+  /* Estados semánticos */
+  --q360-color-exito: #157347;
+  --q360-color-exito-suave: #e5f6ec;
+  --q360-color-alerta: #8a5a00;
+  --q360-color-alerta-suave: #fff3d6;
+  --q360-color-error: #b42318;
+  --q360-color-error-suave: #fde8e8;
+  --q360-color-error-texto: #b91c1c;
+  --q360-color-error-fondo: #fee2e2;
+  --q360-color-indisponible: #5b5f66;
+  --q360-color-indisponible-suave: #eceef1;
+
+  /* Violeta de los gráficos (D208: antes, color del Líder QA) */
+  --q360-color-violeta: #5b21b6;
+  /* Rol Auditor (texto sobre fondo >= 6:1) */
+  --q360-color-auditor: #0f5f6b;
+  --q360-color-auditor-suave: #e0f4f6;
+  /* Solo lectura */
+  --q360-color-solo-lectura: #3b4658;
+  --q360-color-solo-lectura-suave: #eef1f5;
+  /* Observaciones / atención */
+  --q360-color-observacion: var(--q360-color-alerta);
+  --q360-color-observacion-suave: var(--q360-color-alerta-suave);
+  --q360-color-atencion-borde: #c98a00;
+  /* Esqueleto */
+  --q360-color-esqueleto: #e6eaf0;
+  --q360-color-esqueleto-brillo: #f3f5f8;
+  /* Interacción */
+  --q360-objetivo-tactil: 44px;
+  --q360-ancho-tabla-titulo: 260px;
+
+  /* Forma */
+  --q360-radio: 8px;
+  --q360-radio-grande: 12px;
+  --q360-radio-pastilla: 999px;
+
+  /* Foco visible (accesibilidad) */
+  --q360-foco-color: #1d4ed8;
+  --q360-foco-sombra: 0 0 0 3px rgba(37, 99, 235, 0.35);
+
+  /* E4 · riesgo (texto sobre fondo >= 7:1). La forma y la palabra acompañan siempre al color. */
+  --q360-color-riesgo-alto: #991b1b;
+  --q360-color-riesgo-alto-suave: #fde8e8;
+  --q360-color-riesgo-medio: #6b4400;
+  --q360-color-riesgo-medio-suave: #fff0b8;
+  --q360-color-riesgo-bajo: #0f5132;
+  --q360-color-riesgo-bajo-suave: #e5f6ec;
+  /* Lámparas del semáforo: solo relleno decorativo; el borde de 2 px usa el texto terciario. */
+  --q360-lampara-roja: #dc2626;
+  --q360-lampara-amarilla: #facc15;
+  --q360-lampara-verde: #16a34a;
+  /* E4 · bloqueo (insignia sólida: texto blanco sobre #991b1b). */
+  --q360-color-bloqueo: #991b1b;
+  --q360-color-bloqueo-texto: #ffffff;
+  /* E4 · estado del impedimento (texto sobre fondo >= 5,5:1). */
+  --q360-color-imp-abierto: #6b4400;
+  --q360-color-imp-abierto-suave: #fff3d6;
+  --q360-color-imp-escalado: #1d4b9a;
+  --q360-color-imp-escalado-suave: #eef4ff;
+  --q360-color-imp-resuelto: #0f5132;
+  --q360-color-imp-resuelto-suave: #e5f6ec;
+
+  /* E5 · resultado de una ejecución o de una fila: solo ALIAS de los pares de E4 (ningún hexadecimal nuevo). */
+  --q360-color-res-exitosa: var(--q360-color-imp-resuelto);
+  --q360-color-res-exitosa-suave: var(--q360-color-imp-resuelto-suave);
+  --q360-color-res-con-errores: var(--q360-color-imp-abierto);
+  --q360-color-res-con-errores-suave: var(--q360-color-imp-abierto-suave);
+  --q360-color-res-incompleta: var(--q360-color-imp-escalado);
+  --q360-color-res-incompleta-suave: var(--q360-color-imp-escalado-suave);
+  --q360-color-res-fallida: var(--q360-color-riesgo-alto);
+  --q360-color-res-fallida-suave: var(--q360-color-riesgo-alto-suave);
+  /* E5 consulta · grupos y estado de las filas (alias de los pares de resultado) */
+  --q360-color-grupo-nuevas: var(--q360-color-res-exitosa);
+  --q360-color-grupo-nuevas-suave: var(--q360-color-res-exitosa-suave);
+  --q360-color-grupo-cambiaron: var(--q360-color-res-incompleta);
+  --q360-color-grupo-cambiaron-suave: var(--q360-color-res-incompleta-suave);
+  --q360-color-grupo-sin-cambios: var(--q360-color-res-neutra);
+  --q360-color-grupo-con-error: var(--q360-color-res-fallida);
+  --q360-color-grupo-con-error-suave: var(--q360-color-res-fallida-suave);
+  --q360-color-fila-incompleta: var(--q360-color-res-con-errores);
+  --q360-color-fila-lista: var(--q360-color-res-exitosa);
+  --q360-color-res-neutra: var(--q360-color-solo-lectura);
+  --q360-color-res-neutra-suave: var(--q360-color-solo-lectura-suave);
+}

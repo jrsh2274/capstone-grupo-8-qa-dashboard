@@ -1,0 +1,2438 @@
+openapi: 3.1.0
+info:
+  title: Quality360 · Servicio de Organización y seguimiento
+  version: 1.0.0
+  license:
+    name: Uso académico · Capstone Duoc UC
+    identifier: LicenseRef-Capstone-Duoc-UC
+  description: |
+    API interna del servicio dueño de usuarios, roles, supervisión, células,
+    sprints, HDU, historial y auditoría (D9). No se publica fuera de la red
+    interna; el portal llega a través del gateway.
+
+    **Consumidores**
+    - Gateway: reenvía con el token del usuario (`sesionSupabase`) las rutas
+      de igual nombre de `gateway.v1.yaml` y compone `/v1/inicio/*` con
+      `/v1/resumenes/*`.
+    - Certificaciones e Impedimentos: resuelven acceso con `/v1/interno/*` y
+      el token propagado. Nunca leen el esquema `organizacion`.
+    - Organización llama a Impedimentos (E4) para verificar el cierre
+      (`GET /v1/interno/hdu/{hduId}/impedimentos/abiertos`, D60) y para los
+      bloques de impedimentos de las bandejas
+      (`POST /v1/interno/impedimentos/evaluacion`, D87), con el token del
+      usuario y 2 s de tiempo límite (`IMPEDIMENTOS_URL`, `IMPEDIMENTOS_TIMEOUT_MS`).
+    - Integraciones: carga semilla con `credencialServicio` en
+      `/v1/interno/carga/*` y en las operaciones que declaran `SERVICIO` en
+      `x-roles`. Desde E5 (D100, D126) también autoriza con
+      `/v1/interno/acceso` y `/v1/interno/hdu/ambito`, valida el destino con
+      `POST /v1/interno/integraciones/destino` y escribe HDU solo con
+      `POST /v1/interno/integraciones/hdu/upsert`, siempre con el token del
+      usuario (nunca con la credencial de servicio). Consulta de Jira (D136,
+      D138, D151): lee con `POST /v1/interno/integraciones/hdu/estado-codigos`
+      y valida con `POST /v1/interno/integraciones/asignaciones/validar`.
+      Detalle y confirmación por HDU (D201, D202, D204, ADR 0018): esas dos
+      lecturas suman el Analista de la HDU existente y la propuesta del
+      Analista único del QE; el upsert informa `existente` para el bloqueo
+      `HDU_YA_ASIGNADA` y la idempotencia. **Sin migración**: se lee
+      `supervision` (vigente = `fecha_hasta IS NULL`) y la auditoría.
+
+    **Reglas que aplica en cada solicitud**
+    - Identidad desde el token verificado (`sub`); rol y `activo` desde su base
+      de datos, nunca desde el token (D4). Usuario inactivo o sin registro →
+      403 `ACCESO_DENEGADO`.
+    - Ámbito de HDU: el Analista QA ve las HDU con `analistaId` igual a su id;
+      el QE, aquellas donde es responsable o cuyo analista supervisa hoy; el
+      Administrador y el Auditor, todas. Fuera de ámbito → 403 (D12, E7-B02).
+    - El Auditor es de solo lectura: ninguna escritura lo admite (D32). El
+      rol Líder QA se retiró (D208). Las bandejas (`/v1/bandeja/*`) se componen aquí, con
+      Certificaciones por contrato interno (D46).
+    - Toda escritura audita valor anterior, nuevo, actor y fecha en la misma
+      transacción (E1-B12, E2-B04). No hay borrados físicos.
+
+    Las operaciones compartidas con el gateway tienen el mismo cuerpo,
+    respuesta y códigos, salvo 429 y 503 `SERVICIO_NO_DISPONIBLE`, que solo
+    emite el gateway. Excepción (E4, D60): `POST /v1/hdu/{id}/estado` hacia
+    `CERRADA` responde 503 con `ErrorImpedimentosNoVerificables` si
+    Impedimentos no responde. Convenciones: `comun.v1.yaml`.
+servers:
+  - url: http://organizacion:3001
+    description: Red interna de Docker Compose
+  - url: http://localhost:3001
+    description: Desarrollo local
+security:
+  - sesionSupabase: []
+tags:
+  - name: Salud
+    description: Estado del proceso.
+  - name: Sesión
+    description: Perfil del usuario autenticado.
+  - name: Acceso interno
+    description: Resolución de rol, estado activo y ámbito para otros servicios.
+  - name: Resúmenes
+    description: Fuentes de los bloques de `/v1/inicio/*` del gateway.
+  - name: Equipo
+    description: Analistas supervisados y asignables.
+  - name: Usuarios
+    description: Administración de usuarios y roles.
+  - name: Supervisión
+    description: Relación QE–analista y su historial.
+  - name: Auditoría
+    description: Registro de cambios.
+  - name: Catálogos
+    description: Células y sprints.
+  - name: HDU
+    description: Historias de usuario, estados, asignación e historial.
+  - name: Carga semilla
+    description: Altas idempotentes para Integraciones con credencial de servicio.
+  - name: Bandejas
+    description: Bandeja de inicio de cada rol (E7-B03, D29, D33, D46).
+  - name: Auditor
+    description: Consultas y exportaciones del Auditor que pertenecen a Organización (E7-B04).
+
+x-hdu-transversal: [E1-B02#1, E1-B07#3, E1-B11#1]
+
+paths:
+  /health:
+    get:
+      operationId: obtenerSaludOrganizacion
+      tags: [Salud]
+      summary: Estado del servicio
+      security: []
+      x-roles: [PUBLICO]
+      x-hdu: []
+      responses:
+        '200':
+          description: El proceso responde.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Salud'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/me:
+    get:
+      operationId: obtenerPerfil
+      tags: [Sesión]
+      summary: Perfil del usuario autenticado
+      description: Rol leído de la base en cada solicitud. Usuario inactivo o sin registro → 403.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E1-F11#3, E1-B01#2, E1-B10#1, E1-B10#2, E1-B10#3, E7-F01#1]
+      responses:
+        '200':
+          description: Perfil vigente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Perfil'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/acceso:
+    get:
+      operationId: resolverAcceso
+      tags: [Acceso interno]
+      summary: Rol vigente, estado activo y ámbito del usuario del token
+      description: |
+        Implementación remota de `ResolutorDeAcceso` (`packages/auth-nest`)
+        para Certificaciones e Impedimentos. Responde 200 también si el
+        usuario está inactivo (`activo: false`) para que el guard del llamador
+        lo deniegue. Sin caché: refleja desactivaciones y cambios de rol en la
+        siguiente solicitud. Usuario sin registro en Organización → 403.
+        Certificaciones exige `rol: AUDITOR` en `/v1/auditor/*`.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E1-B02#2, E1-B02#3, E7-B04#2, E4-B04#2, E5-B01#3, E5-B04#2]
+      responses:
+        '200':
+          description: Resolución de acceso.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResolucionAcceso'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/hdu/{id}/acceso:
+    parameters:
+      - $ref: '#/components/parameters/HduIdPath'
+    get:
+      operationId: resolverAccesoHdu
+      tags: [Acceso interno]
+      summary: ¿Puede el usuario del token acceder a esta HDU?
+      description: |
+        Aplica el ámbito de HDU. Responde 200 con `permitido: false` si está
+        fuera de ámbito o no existe, para no revelar existencia. Usuario
+        inactivo o sin registro → 403. Si se permite, incluye `actor` (nombre y
+        rol de quien consulta) y `hdu` (código, título, estado, célula, sprint,
+        QE responsable y analista), que Certificaciones usa para sus reglas y
+        para el certificado (E3).
+
+        Relación de solo lectura (D32): `LECTOR_AUDITORIA` si es Auditor.
+
+        E4 (D86, D89): Impedimentos la usa igual que Certificaciones. Con
+        `incluirCandidatos=true` agrega `candidatosResponsable` (personas
+        activas para el responsable de un impedimento, tabla 3.5 del backlog
+        E4). `hdu` trae además `celulaId`, `sprintId` y `sprintFin`.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E2-F04#2, E2-B03#1, E2-B03#2, E2-B03#3, E3-B01#1, E7-B02#2, E4-B01#3, E4-F01#1, E4-F03#2]
+      parameters:
+        - name: incluirCandidatos
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Resolución de acceso a la HDU.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccesoHdu'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/hdu/responsable:
+    get:
+      operationId: listarHduResponsable
+      tags: [Acceso interno]
+      summary: HDU donde el QE del token es el responsable
+      description: Para la bandeja de aprobaciones de Certificaciones (E3-F03#3). Solo rol QE.
+      x-roles: [QE]
+      x-hdu: [E3-F03#3]
+      responses:
+        '200':
+          description: HDU del QE responsable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListaHduResponsable'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/hdu/ambito:
+    get:
+      operationId: resolverAmbitoLecturaHdu
+      tags: [Acceso interno]
+      summary: HDU que el usuario del token puede leer
+      description: |
+        Para que Certificaciones autorice lecturas en lote (bandejas y
+        consultas del Auditor) con una sola llamada, sin leer el esquema
+        `organizacion` (D47). Mismo ámbito que `GET /v1/hdu` (E2-B03, E7-B02):
+        Administrador y Auditor → `todas: true`; QE y Analista QA → su ámbito
+        de E2. Sin caché. Usuario
+        inactivo o sin registro → 403.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E7-B02#2, E7-B03#1, E4-F02#1, E4-B04#2, E5-F04#3, E5-B04#2]
+      responses:
+        '200':
+          description: Ámbito de lectura.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/AmbitoLecturaHdu'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/hdu/ambito/detalle:
+    get:
+      operationId: listarHduAmbito
+      tags: [Acceso interno]
+      summary: Datos de todas las HDU que el usuario del token puede leer
+      description: |
+        E4 (D86). Mismo ámbito que `GET /v1/interno/hdu/ambito`, pero con los
+        datos de cada HDU (código, título, estado, célula, sprint con su fin,
+        QE responsable y analista). Impedimentos lo usa para «Riesgo por HDU»
+        (`GET /v1/riesgo/hdu`), que incluye HDU sin impedimentos y, para
+        Administrador y Auditor, todas. Ordenadas por código. Sin caché.
+        Usuario inactivo o sin registro → 403.
+      x-roles: [ADMINISTRADOR, QE, AUDITOR]
+      x-hdu: [E4-F04#3]
+      parameters:
+        - name: incluirCerradas
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: HDU del ámbito.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ListaHduLote'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/hdu/consulta:
+    post:
+      operationId: consultarHduLote
+      tags: [Acceso interno]
+      summary: Datos de varias HDU del ámbito del usuario
+      description: |
+        Es una lectura; usa POST solo para enviar hasta 1000 ids. Devuelve
+        código, título, estado, célula, sprint, QE responsable y analista de
+        cada HDU pedida, para que Certificaciones muestre la HDU en la
+        bitácora global (E7-B04#1). Si algún id está fuera del ámbito del
+        usuario o no existe, responde 403 completo, sin datos parciales (D12).
+        Excepción (D55): para Administrador y Auditor, que leen todo, los ids
+        que Organización no conoce se omiten de `items` en vez de dar 403, y
+        quien llama los muestra como «HDU no disponible».
+
+        E4 (D69, D86): Impedimentos la usa para armar las filas de sus
+        listados; cada HDU trae además `celulaId`, `sprintId` y `sprintFin`.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E7-B04#1, E4-F02#1, E4-F04#3, E4-B04#2]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './comun.v1.yaml#/components/schemas/ConsultaHduLote'
+      responses:
+        '200':
+          description: Una HDU por id, en el orden pedido.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ListaHduLote'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/auditoria/exportaciones:
+    post:
+      operationId: registrarExportacion
+      tags: [Acceso interno]
+      summary: Registrar en la auditoría una exportación hecha por otro servicio
+      description: |
+        Certificaciones lo llama, con el token del Auditor, antes de entregar
+        el CSV de bitácora o de certificados (D48). Organización verifica que
+        el usuario del token sea Auditor activo y registra `EXPORTAR`
+        (entidad `EXPORTACION`) con actor, recurso, filtros y filas (D35). Si
+        no responde, Certificaciones no entrega el archivo. Las exportaciones
+        de Organización se registran sin pasar por aquí. Desde E4 también lo
+        llama Impedimentos (recursos `IMPEDIMENTOS` y `GESTION_IMPEDIMENTOS`, D70).
+      x-roles: [AUDITOR]
+      x-hdu: [E7-B04#3, E4-B04#2]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './comun.v1.yaml#/components/schemas/RegistroExportacion'
+      responses:
+        '201':
+          description: Exportación registrada.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                additionalProperties: false
+                properties:
+                  id:
+                    $ref: '#/components/schemas/Uuid'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  # ------------------------------------------------- E5 · integraciones (D100, D120, D124)
+  /v1/interno/integraciones/destino:
+    post:
+      operationId: resolverDestinoIntegracion
+      tags: [Acceso interno]
+      summary: Validar y nombrar el destino de las HDU importadas
+      description: |
+        Es una lectura; usa POST para enviar el destino. Integraciones la
+        llama con el token del Administrador al guardar la configuración de
+        Jira (422 si no es válido) y al leerla (para mostrar nombres y
+        `avisosDestino`). Reglas (D99, D120): la célula existe; el sprint de
+        respaldo existe **y pertenece a la célula**; el QE existe, está activo
+        y tiene rol QE. Responde 200 con `errores[]` vacío si todo es válido, y
+        200 con los errores por campo si no; no escribe nada. Solo
+        Administrador activo (403 al resto).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E5-F01#1, E5-B01#1]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './comun.v1.yaml#/components/schemas/DestinoHdu'
+      responses:
+        '200':
+          description: Destino resuelto.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/DestinoHduResuelto'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/integraciones/hdu/estado-codigos:
+    post:
+      operationId: estadoCodigosHduIntegracion
+      tags: [Acceso interno]
+      summary: Estado de HDU por código (clasificación de una consulta)
+      description: |
+        Lectura (usa POST para enviar la lista). Integraciones la llama al
+        guardar cada tanda de una consulta de Jira (D136) con el token del
+        Administrador: por cada código (sin distinguir mayúsculas, D97) dice
+        si existe y, si existe, su id, estado, origen, título, descripción,
+        prioridad y el nombre del QE responsable. 1 a 100 códigos (101 → 400).
+        No escribe ni audita. Solo Administrador activo; la credencial de
+        servicio → 403. Un código con formato inválido se responde `existe:
+        false` (la regla de formato la aplica Integraciones al mapear).
+        Desde D204 suma `analista` (nombre del Analista asignado o `null`):
+        con `qeResponsable` es la alerta «Esta HDU ya fue asignada a <QE> /
+        <Analista>».
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E5-B02#4, E5-B02#6, E5-B05#2, E5-B07#6]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './comun.v1.yaml#/components/schemas/SolicitudEstadoCodigos'
+      responses:
+        '200':
+          description: Estado por código, en el orden pedido.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ResultadoEstadoCodigos'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/integraciones/asignaciones/validar:
+    post:
+      operationId: validarAsignacionesIntegracion
+      tags: [Acceso interno]
+      summary: Validar asignaciones y proponer sprint
+      description: |
+        Lectura (usa POST para enviar la lista). Integraciones la llama al
+        editar filas de una consulta y antes de confirmar (D138, D140), con el
+        token del Administrador; 1 a 100 combinaciones. Reglas, solo para los
+        campos presentes: célula existente y activa (`CATALOGO_INVALIDO`,
+        campo `celulaId`); QE activo con rol QE (`QE_INVALIDO`); analista
+        activo con rol Analista QA (`ANALISTA_INVALIDO`) **y del equipo
+        vigente del QE de la misma combinación** (`ANALISTA_FUERA_DE_EQUIPO`;
+        también si viene `analistaId` sin `qeResponsableId`); sprint existente
+        y **de la célula** (`CATALOGO_INVALIDO`, campo `sprintId`, D120).
+        Devuelve los nombres para guardarlos en la fila (D148). Con
+        `proponerSprint` y sin
+        `sprintId`, propone (D137): el sprint de esa célula cuyo nombre
+        coincide sin distinguir mayúsculas con `nombreJira` (`JIRA`); si no,
+        `respaldoId` si es de la célula (`RESPALDO`); si no, ninguno. Responde
+        200 aunque haya errores. Solo Administrador activo; la credencial de
+        servicio → 403.
+
+        **Analista único (D201).** Con `proponerAnalista: true`,
+        `qeResponsableId` válido y sin `analistaId`: cuenta los usuarios con
+        rol Analista QA y `activo` cuya `supervision` con ese QE está vigente
+        (`fecha_hasta IS NULL`; el índice único del analista vigente, D190,
+        garantiza un solo QE por analista). Devuelve `analistasActivos` y,
+        solo si es exactamente 1, `analistaPropuesto`. Un supervisado
+        inactivo o una supervisión cerrada no cuentan. Es la misma regla que
+        filtra `GET /v1/catalogos/personas?supervisorId=` (D147); ambas usan
+        una sola consulta del repositorio de supervisión.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E5-F05#4, E5-F05#11, E5-B05#4, E5-B05#8, E5-F07#2, E5-F07#3, E5-F07#8, E5-B07#1, E5-B07#2, E5-B07#3, E5-B07#10]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './comun.v1.yaml#/components/schemas/SolicitudValidarAsignaciones'
+      responses:
+        '200':
+          description: Resultado por combinación, en el orden pedido.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ResultadoValidarAsignaciones'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/integraciones/hdu/upsert:
+    post:
+      operationId: upsertHduIntegracion
+      tags: [Acceso interno]
+      summary: Crear o actualizar HDU desde una fuente externa
+      description: |
+        Única vía por la que Integraciones escribe HDU (D100). Exige el token
+        de un **Administrador activo** propagado por Integraciones: QE,
+        Analista, Auditor o la credencial de servicio (`X-Q360-Servicio-Token`)
+        → 403, sin token → 401, aunque `PERMITIR_CARGA_SEMILLA` sea `true`.
+        Lote de 1 a 25 filas; 26 o más → 400 `VALIDACION` (E5-B03-T13).
+
+        Por cada fila, en este orden:
+        1. Reglas de la fila: código (`^[A-Za-z0-9][A-Za-z0-9._-]*$`, máx. 40)
+           → `CODIGO_INVALIDO`; título vacío → `TITULO_VACIO`; más de 200 →
+           `TITULO_LARGO`.
+        2. Busca la HDU por `codigo_normalizado` (sin distinguir mayúsculas,
+           D97).
+        3. **Existe:** `CERRADA` → `OMITIDA` `HDU_CERRADA`; origen `MANUAL` sin
+           `vincularExistentes` → `OMITIDA` `HDU_MANUAL_EXISTENTE`; si no,
+           compara `titulo`, `descripcion` y `prioridad` (un valor vacío o
+           `null` nunca borra, D98) → `OMITIDA` `SIN_CAMBIOS` o `ACTUALIZADA`
+           con `cambios`. Al vincular una manual, su `origen` pasa al de la
+           solicitud (y `clave_externa`/`url_externa` si es Jira). Nunca toca
+           estado, analista, QE, célula, sprint, checklist ni impedimentos;
+           `celula`, `sprint` y `qeCorreo` de la fila se ignoran. Audita
+           `ACTUALIZAR_HDU` (entidad `HDU`, antes y después).
+        4. **No existe:** célula = `celula` de la fila o la del destino
+           (`CELULA_NO_ENCONTRADA`); sprint por nombre **solo entre los de esa
+           célula**; sin coincidencia: `sprintNoEncontrado` decide
+           (`RESPALDO` con advertencia o error `SPRINT_NO_ENCONTRADO`); sin
+           nombre: el de respaldo si es de esa célula, si no
+           `SPRINT_REQUERIDO` (D120). QE = `qeCorreo` o el del destino
+           (`QE_INVALIDO` si no es QE activo). Crea en `PENDIENTE`, sin
+           analista, con `creado_por` = el Administrador, `origen`, historial
+           inicial y auditoría `CREAR_HDU` (con `origen`), por el mismo camino
+           que `POST /v1/hdu` (E2-B01).
+
+        Cada fila es una transacción; con `estricto: true`, el lote completo
+        es una transacción (todo o nada, D125). `soloSimular: true` hace lo
+        mismo sin escribir ni auditar. Un fallo inesperado en una fila →
+        `ERROR` `ERROR_INTERNO` sin afectar a las demás. No llama a
+        Certificaciones ni a Impedimentos.
+
+        **Modo confirmación** (con `consultaId`, D140, D151). Cada fila trae
+        `operacion`; `destino` y `sprintNoEncontrado` no se usan.
+        - `CREAR`: reglas de la fila (paso 1); si el código ya existe →
+          `OMITIDA` `HDU_CREADA_DESPUES` (nunca actualiza; también si la
+          unicidad salta al insertar, E5-B05-T21). Vuelve a validar
+          `asignacion` con D138 (célula activa, QE activo con rol QE,
+          analista activo del equipo vigente del QE, sprint de la célula);
+          si falla → `ERROR` `ASIGNACION_INVALIDA` con `errorAsignacion`.
+          Crea en `PENDIENTE` **con** la célula, el sprint, el QE y el
+          analista elegidos, `creado_por` = el Administrador, por el mismo
+          caso de uso que `POST /v1/hdu` (historial inicial de estado), más
+          una entrada inicial en `hdu_historial_asignacion` (analista
+          anterior `null`, motivo fijo «Asignación inicial al confirmar la
+          consulta de Jira», actor el Administrador) y la auditoría
+          `CREAR_HDU` con `origen`, `consultaId` y la asignación (D141).
+        - `ACTUALIZAR`: paso 3 con `vincularExistentes: true` para esa fila
+          (D144): `CERRADA` → `OMITIDA` `HDU_CERRADA`; sin diferencias →
+          `OMITIDA` `SIN_CAMBIOS`; si no, actualiza solo título,
+          descripción y prioridad (`ACTUALIZAR_HDU` con antes y después);
+          una `MANUAL` pasa a `JIRA` con `claveExterna` y `urlExterna`. Si
+          la HDU no existe → `ERROR` `ERROR_INTERNO`.
+
+        **Existente e idempotencia (D202, D204).** En `CREAR`, cuando el
+        código ya existe (antes de insertar o por la unicidad de
+        `codigo_normalizado` al insertar), la fila responde `OMITIDA`
+        `HDU_CREADA_DESPUES` **con `existente`**: id, nombre del QE
+        responsable y del Analista **actuales**, `creadaPorEstaConsulta`
+        (la auditoría `CREAR_HDU` de esa HDU lleva el `consultaId` de la
+        solicitud) y `creadaPorActor` (y su actor es el usuario del token).
+        No se escribe ni se audita nada en ese caso. El upsert sigue siendo
+        de lote y nunca responde 409 por una fila: Integraciones traduce
+        `existente` a 200 `repetida` o a 409 `HDU_YA_ASIGNADA`. Sirve igual
+        para el lote y para la confirmación de una sola fila (lote de 1).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E5-B02#1, E5-B03#2, E5-B03#3, E5-B05#6, E5-B05#7, E5-B05#9, E5-B07#4, E5-B07#7, E5-B07#8, E5-B07#11]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './comun.v1.yaml#/components/schemas/SolicitudUpsertHdu'
+      responses:
+        '200':
+          description: Resultado por fila, en el orden pedido.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ResultadoUpsertHdu'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  # ------------------------------------------------------------ E7 · bandejas
+  /v1/bandeja/analista:
+    get:
+      operationId: obtenerBandejaAnalista
+      tags: [Bandejas]
+      summary: Bandeja del Analista QA
+      description: |
+        Solo rol `ANALISTA_QA`; cualquier otro, incluido el Administrador, 403
+        con el mismo cuerpo (D33). Ámbito: HDU con `analistaId` igual al
+        usuario. Organización compone sus datos con
+        `POST /v1/interno/checklist/estados` de Certificaciones (2 s de tiempo
+        límite, `CERTIFICACIONES_TIMEOUT_MS`), propagando `Authorization` y
+        `x-trace-id` (D46).
+
+        - Contadores: `abiertas` (Organización), `conObservaciones` y
+          `esperandoAprobacion` (Certificaciones). No dependen de los filtros.
+        - Lista: orden por defecto observadas primero, luego prioridad (alta a
+          baja), luego sprint. Si Certificaciones no responde, sus contadores y
+          el `seguimiento` de cada fila vienen `indisponible`, la lista sigue
+          con orden de respaldo `prioridad:desc` y la respuesta es 200 (E7-B03#2).
+        - `soloConObservaciones` depende de Certificaciones: si no responde, el
+          bloque `hdu` viene `indisponible` en vez de una lista sin filtrar.
+
+        **E4 (D87).** El bloque `impedimentos` sale de
+        `POST /v1/interno/impedimentos/evaluacion` de Impedimentos (lotes de
+        hasta 1000 HDU, 2 s, `IMPEDIMENTOS_TIMEOUT_MS`), con el estado, el fin
+        del sprint y el avance que Organización ya tiene (D69). Si Impedimentos
+        no responde, solo esos bloques y el `bloqueo` de cada fila vienen `indisponible` y la
+        respuesta es 200. Los contadores y listas certificados de E7 no cambian (D71).
+        Contador `impedimentosAbiertos` y `bloqueo` por fila; sin riesgo (D73).
+        `soloBloqueadas` depende de Impedimentos: si no responde, `hdu` viene
+        `indisponible`.
+      x-roles: [ANALISTA_QA]
+      x-hdu: [E7-F01#3, E7-F02#1, E7-F02#2, E7-F02#3, E7-B03#1, E7-B03#2, E7-B03#3, E4-F01#1, E4-B01#2]
+      parameters:
+        - $ref: '#/components/parameters/FiltroEstadoHdu'
+        - $ref: '#/components/parameters/FiltroCelula'
+        - $ref: '#/components/parameters/FiltroSprint'
+        - name: soloConObservaciones
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - $ref: './comun.v1.yaml#/components/parameters/FiltroSoloBloqueadas'
+        - $ref: '#/components/parameters/FiltroBusqueda'
+        - $ref: '#/components/parameters/Orden'
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPaginaBandeja'
+      responses:
+        '200':
+          description: Bandeja con cada bloque `ok` o `indisponible`.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/BandejaAnalista'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/bandeja/qe:
+    get:
+      operationId: obtenerBandejaQe
+      tags: [Bandejas]
+      summary: Bandeja del QE
+      description: |
+        Solo rol `QE` (D33). Ámbito: HDU donde el usuario es QE responsable;
+        las de sus analistas con otro QE responsable no aparecen (E7-F03#3).
+        Una fila por HDU y acción pendiente, la más antigua primero.
+
+        - `sinAnalista` y las acciones `ASIGNAR` salen de Organización.
+        - `porAprobar`, `listasCertificar`, `listasCerrar` y las acciones
+          `APROBAR`, `CERTIFICAR` y `CERRAR` salen de Certificaciones. Si no
+          responde, esos contadores vienen `indisponible` y la lista trae solo
+          las acciones `ASIGNAR` con `calculoParcial: true` (E7-B03-T09).
+        - Filtrar por `tipoAccion` distinto de `ASIGNAR` con Certificaciones
+          caída deja el bloque `acciones` `indisponible`.
+        - El resumen de equipo de E1-F03 sigue en `GET /v1/inicio/qe`.
+
+        **E4 (D87).** El bloque `impedimentos` sale de
+        `POST /v1/interno/impedimentos/evaluacion` de Impedimentos (lotes de
+        hasta 1000 HDU, 2 s, `IMPEDIMENTOS_TIMEOUT_MS`), con el estado, el fin
+        del sprint y el avance que Organización ya tiene (D69). Si Impedimentos
+        no responde, solo esos bloques vienen `indisponible` y la
+        respuesta es 200. Los contadores y listas certificados de E7 no cambian (D71).
+        Contadores `impedimentosAbiertos`, `impedimentosNuevos` (menos de 24 h,
+        D72) y `hduRiesgoAlto`; lista aparte de hasta 10 (D71: `acciones` no
+        recibe filas) y `bloqueo` en las filas `CERRAR` (D81).
+      x-roles: [QE]
+      x-hdu: [E7-F01#3, E7-F03#1, E7-F03#2, E7-F03#3, E7-B03#1, E7-B03#2, E7-B03#3, E4-F01#3]
+      parameters:
+        - name: tipoAccion
+          in: query
+          required: false
+          schema:
+            $ref: './comun.v1.yaml#/components/schemas/TipoAccionQe'
+        - $ref: '#/components/parameters/FiltroCelula'
+        - $ref: '#/components/parameters/FiltroSprint'
+        - $ref: '#/components/parameters/FiltroAnalista'
+        - $ref: '#/components/parameters/FiltroBusqueda'
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPaginaBandeja'
+      responses:
+        '200':
+          description: Bandeja con cada bloque `ok` o `indisponible`.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/BandejaQe'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/bandeja/admin:
+    get:
+      operationId: obtenerBandejaAdmin
+      tags: [Bandejas]
+      summary: Bandeja del Administrador
+      description: |
+        Solo rol `ADMINISTRADOR` (D33). Todo sale de Organización y no
+        depende de Certificaciones (E7-B03-T11). Si Organización no responde,
+        el gateway devuelve 503 y el portal muestra el error con «Reintentar»
+        (E7-F05#2).
+
+        - Contadores sobre usuarios activos, salvo `usuariosInactivos`.
+        - `pendientes`: una fila por analista activo sin QE y por QE activo
+          sin analistas (D51, D208).
+        - `ultimosCambios`: las 10 entradas más recientes de la auditoría de
+          usuarios, sin contraseñas ni tokens.
+
+        **E4 (D87).** El bloque `impedimentos` sale de
+        `POST /v1/interno/impedimentos/evaluacion` de Impedimentos (lotes de
+        hasta 1000 HDU, 2 s, `IMPEDIMENTOS_TIMEOUT_MS`), con el estado, el fin
+        del sprint y el avance que Organización ya tiene (D69). Si Impedimentos
+        no responde, solo esos bloques vienen `indisponible` y la
+        respuesta es 200. Los contadores y listas certificados de E7 no cambian (D71).
+        Contadores `impedimentosAbiertos`, `hduBloqueadas` y `hduRiesgoAlto` y
+        lista de los escalados a él. `hduRiesgoAlto` necesita el avance de
+        Certificaciones: es el único bloque de esta bandeja que la consulta, y
+        si no responde solo ese contador queda `indisponible` (E7-B03-T11 se
+        mantiene para los bloques certificados).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E7-F01#3, E7-F05#1, E7-F05#2, E7-F05#3, E7-B03#1, E7-B03#3, E4-F03#2]
+      parameters:
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPaginaBandeja'
+      responses:
+        '200':
+          description: Bandeja del Administrador.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/BandejaAdmin'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/bandeja/auditor:
+    get:
+      operationId: obtenerBandejaAuditor
+      tags: [Bandejas]
+      summary: Bandeja del Auditor (contadores y pestaña HDU)
+      description: |
+        Solo rol `AUDITOR` (D33). Ámbito: todas las HDU, solo lectura.
+        `hduTotal` y `cambiosUsuarios7d` salen de Organización; `certificados`
+        y `eventos7d` de `GET /v1/interno/resumen-auditoria` de
+        Certificaciones. Si Certificaciones no responde, esos contadores y el
+        `seguimiento` de cada fila vienen `indisponible`; filtrar por
+        `certificado` deja el bloque `hdu` `indisponible`.
+        `desde`/`hasta` filtran por `actualizadoEn`.
+
+        **E4 (D87).** El bloque `impedimentos` sale de
+        `POST /v1/interno/impedimentos/evaluacion` de Impedimentos (lotes de
+        hasta 1000 HDU, 2 s, `IMPEDIMENTOS_TIMEOUT_MS`), con el estado, el fin
+        del sprint y el avance que Organización ya tiene (D69). Si Impedimentos
+        no responde, solo esos bloques vienen `indisponible` y la
+        respuesta es 200. Los contadores y listas certificados de E7 no cambian (D71).
+        Contadores `impedimentosAbiertos` y `hduBloqueadas`. La lista `hdu` y
+        su CSV no cambian de columnas (D71, D80).
+      x-roles: [AUDITOR]
+      x-hdu: [E7-F01#3, E7-F06#1, E7-F06#3, E7-B02#2, E7-B03#1, E7-B03#2, E7-B03#3, E4-B04#2]
+      parameters:
+        - $ref: '#/components/parameters/FiltroCelula'
+        - $ref: '#/components/parameters/FiltroSprint'
+        - $ref: '#/components/parameters/FiltroEstadoHdu'
+        - $ref: '#/components/parameters/FiltroQe'
+        - $ref: '#/components/parameters/FiltroAnalista'
+        - name: certificado
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [con, sin]
+        - $ref: '#/components/parameters/FiltroDesde'
+        - $ref: '#/components/parameters/FiltroHasta'
+        - $ref: '#/components/parameters/FiltroBusqueda'
+        - $ref: '#/components/parameters/Orden'
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPaginaBandeja'
+      responses:
+        '200':
+          description: Bandeja con cada bloque `ok` o `indisponible`.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/BandejaAuditor'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  # ----------------------------------------------------- E7 · consultas del Auditor
+  /v1/auditor/auditoria-usuarios:
+    get:
+      operationId: listarAuditoriaUsuarios
+      tags: [Auditor]
+      summary: Auditoría de usuarios con filtros
+      description: |
+        Solo rol `AUDITOR`; el Administrador también recibe 403 (D38,
+        E7-B04#2). Entidades `USUARIO`, `SUPERVISION` y `EXPORTACION`, de la
+        más reciente a la más antigua. `antes` y `despues` solo traen campos
+        de la lista blanca: nunca contraseñas, tokens ni secretos (E1-B12#3).
+        Un filtro sin coincidencias → 200 con `items` vacío y `total` 0.
+      x-roles: [AUDITOR]
+      x-hdu: [E7-F06#1, E7-F06#2, E7-F06#3, E7-B04#1, E7-B04#2]
+      parameters:
+        - $ref: '#/components/parameters/FiltroDesde'
+        - $ref: '#/components/parameters/FiltroHasta'
+        - name: actorId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - name: operacion
+          in: query
+          required: false
+          schema:
+            $ref: './comun.v1.yaml#/components/schemas/OperacionAuditoriaUsuarios'
+        - name: usuarioAfectadoId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPaginaBandeja'
+      responses:
+        '200':
+          description: Página de la auditoría de usuarios.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/PaginaAuditoriaUsuarios'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/auditor/exportaciones/hdu:
+    get:
+      operationId: exportarHduAuditor
+      tags: [Auditor]
+      summary: Exportar a CSV la pestaña HDU del Auditor
+      description: |
+        Mismos filtros que `GET /v1/bandeja/auditor` y las columnas de la
+        pestaña: código, título, célula, sprint, estado, QE, analista, avance,
+        certificado y actualizada. Avance y certificado salen de
+        Certificaciones: si no responde, 503 sin archivo (no se exporta un
+        avance vacío, D48). Registra `EXPORTAR` con recurso `HDU`.
+      x-roles: [AUDITOR]
+      x-hdu: [E7-F06#2, E7-B04#2, E7-B04#3]
+      parameters:
+        - $ref: '#/components/parameters/FiltroCelula'
+        - $ref: '#/components/parameters/FiltroSprint'
+        - $ref: '#/components/parameters/FiltroEstadoHdu'
+        - $ref: '#/components/parameters/FiltroQe'
+        - $ref: '#/components/parameters/FiltroAnalista'
+        - name: certificado
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [con, sin]
+        - $ref: '#/components/parameters/FiltroDesde'
+        - $ref: '#/components/parameters/FiltroHasta'
+        - $ref: '#/components/parameters/FiltroBusqueda'
+      responses:
+        '200':
+          $ref: '#/components/responses/ExportacionCsv'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '422':
+          $ref: '#/components/responses/ExportacionExcedeLimite'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+        '503':
+          $ref: '#/components/responses/ServicioNoDisponible'
+
+  /v1/auditor/exportaciones/auditoria-usuarios:
+    get:
+      operationId: exportarAuditoriaUsuarios
+      tags: [Auditor]
+      summary: Exportar a CSV la auditoría de usuarios
+      description: |
+        Mismos filtros y columnas que `GET /v1/auditor/auditoria-usuarios`
+        (fecha, actor, operación, usuario afectado, cambios, motivo). La
+        propia exportación queda como última entrada (E7-B04-T10).
+      x-roles: [AUDITOR]
+      x-hdu: [E7-F06#2, E7-B04#2, E7-B04#3]
+      parameters:
+        - $ref: '#/components/parameters/FiltroDesde'
+        - $ref: '#/components/parameters/FiltroHasta'
+        - name: actorId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - name: operacion
+          in: query
+          required: false
+          schema:
+            $ref: './comun.v1.yaml#/components/schemas/OperacionAuditoriaUsuarios'
+        - name: usuarioAfectadoId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+      responses:
+        '200':
+          $ref: '#/components/responses/ExportacionCsv'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '422':
+          $ref: '#/components/responses/ExportacionExcedeLimite'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/resumenes/qe/equipo:
+    get:
+      operationId: resumenEquipoQe
+      tags: [Resúmenes]
+      summary: Cantidad de analistas vigentes del QE autenticado
+      description: Fuente del bloque `equipo` de `GET /v1/inicio/qe`. 0 solo si la consulta terminó bien sin relaciones vigentes.
+      x-roles: [QE]
+      x-hdu: [E1-F03#1, E1-F03#2, E1-B03#1, E1-B03#2]
+      responses:
+        '200':
+          description: Resumen del equipo.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumenEquipoQe'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/resumenes/qe/hdu:
+    get:
+      operationId: resumenHduQe
+      tags: [Resúmenes]
+      summary: HDU en el ámbito del QE autenticado
+      description: Fuente del bloque `hdu` de `GET /v1/inicio/qe`. Cuenta solo HDU autorizadas del QE (E1-B03#1).
+      x-roles: [QE]
+      x-hdu: [E1-F03#1, E1-F03#2, E1-B03#1, E1-B03#2, E1-B03#3]
+      responses:
+        '200':
+          description: Conteo de HDU por estado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumenHduQe'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/resumenes/qa/supervisor:
+    get:
+      operationId: resumenSupervisorQa
+      tags: [Resúmenes]
+      summary: QE vigente del analista
+      description: |
+        Fuente del bloque `supervisor` de `GET /v1/inicio/qa`. `supervisor: null`
+        explícito si no tiene QE vigente (E1-B05#2). Analista QA: solo su propio
+        id (otro → 403, E1-B05#3). Administrador: `analistaId` obligatorio (400
+        si falta; 404 si no es Analista QA).
+      x-roles: [ANALISTA_QA, ADMINISTRADOR]
+      x-hdu: [E1-F06#1, E1-F06#2, E1-B05#1, E1-B05#2, E1-B05#3]
+      parameters:
+        - $ref: '#/components/parameters/AnalistaIdQuery'
+      responses:
+        '200':
+          description: Supervisor vigente o `null`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumenSupervisorQa'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/resumenes/qa/hdu:
+    get:
+      operationId: resumenHduQa
+      tags: [Resúmenes]
+      summary: HDU asignadas al analista
+      description: Fuente del bloque `hdu` de `GET /v1/inicio/qa`. Mismo ámbito y parámetros que `/v1/resumenes/qa/supervisor`.
+      x-roles: [ANALISTA_QA, ADMINISTRADOR]
+      x-hdu: [E1-F06#1, E1-F06#3, E1-B05#1, E1-B05#3]
+      parameters:
+        - $ref: '#/components/parameters/AnalistaIdQuery'
+      responses:
+        '200':
+          description: Conteo de HDU asignadas por estado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumenHduQa'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/resumenes/admin/usuarios:
+    get:
+      operationId: resumenUsuariosAdmin
+      tags: [Resúmenes]
+      summary: Totales de usuarios por estado y rol
+      description: Fuente del bloque `usuarios` de `GET /v1/inicio/admin`. Sin caché (E1-B06#3).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-F08#1, E1-B06#1, E1-B06#2, E1-B06#3]
+      responses:
+        '200':
+          description: Resumen de usuarios.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumenUsuariosAdmin'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/resumenes/admin/supervision:
+    get:
+      operationId: resumenSupervisionAdmin
+      tags: [Resúmenes]
+      summary: Totales de relaciones de supervisión
+      description: Fuente del bloque `supervision` de `GET /v1/inicio/admin`. Sin caché.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-F08#1, E1-B06#1, E1-B06#2]
+      responses:
+        '200':
+          description: Resumen de supervisión.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumenSupervisionAdmin'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/qe/analistas:
+    get:
+      operationId: listarAnalistasSupervisados
+      tags: [Equipo]
+      summary: Analistas con supervisión vigente de un QE
+      description: Igual que en el gateway. QE solo su equipo (`qeId` ajeno → 403); Administrador con `qeId` obligatorio.
+      x-roles: [QE, ADMINISTRADOR]
+      x-hdu: [E1-F04#1, E1-F04#2, E1-F04#3, E1-B02#3, E1-B04#1, E1-B04#2, E1-B04#3]
+      parameters:
+        - name: qeId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+      responses:
+        '200':
+          description: Equipo vigente.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EquipoQe'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/qe/analistas-asignables:
+    get:
+      operationId: listarAnalistasAsignables
+      tags: [Equipo]
+      summary: Analistas que el usuario puede asignar a una HDU
+      description: QE, analistas activos de su equipo vigente; Administrador, todos los analistas activos.
+      x-roles: [QE, ADMINISTRADOR]
+      x-hdu: [E2-F02#1, E2-F02#2]
+      responses:
+        '200':
+          description: Analistas asignables.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListaAnalistasAsignables'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/usuarios:
+    get:
+      operationId: listarUsuarios
+      tags: [Usuarios]
+      summary: Listar y buscar usuarios
+      description: Igual que en el gateway. Orden por `nombre`; `q` busca en nombre o correo sin distinguir mayúsculas.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-F09#1, E1-F10#1, E7-F05#3, E7-F07#1]
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 120
+        - name: rol
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Rol'
+        - name: activo
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPagina'
+      responses:
+        '200':
+          description: Página de usuarios.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginaUsuarios'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+    post:
+      operationId: crearUsuario
+      tags: [Usuarios]
+      summary: Registrar un usuario
+      description: |
+        Orden: esquema (400) → correo único (409) → cuenta en Supabase Auth con
+        `auth.admin.inviteUserByEmail` → registro con `id = sub` y auditoría
+        `CREAR_USUARIO` en una transacción. Si falla el registro local tras
+        crear la cuenta, se elimina la cuenta creada (compensación).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-F09#2, E1-B06#3, E1-B07#1, E1-B12#1, E7-F07#1, E7-B01#1, E7-B01#2, E7-B01#3, E7-B02#3]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NuevoUsuario'
+      responses:
+        '201':
+          description: Usuario creado y activo.
+          headers:
+            Location:
+              description: '`/v1/usuarios/{id}`'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Usuario'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '409':
+          description: Correo duplicado.
+          x-codigos: [CORREO_DUPLICADO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+        '503':
+          $ref: '#/components/responses/ProveedorIdentidadNoDisponible'
+
+  /v1/usuarios/{id}:
+    parameters:
+      - $ref: '#/components/parameters/UsuarioIdPath'
+    get:
+      operationId: obtenerUsuario
+      tags: [Usuarios]
+      summary: Un usuario por id
+      description: Para la preselección `?usuario=<id>` de `/admin/usuarios` (D44). Inexistente → 404.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E7-F05#3]
+      responses:
+        '200':
+          description: Usuario.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Usuario'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+    patch:
+      operationId: actualizarUsuario
+      tags: [Usuarios]
+      summary: Actualizar datos o estado de acceso de un usuario
+      description: Mismas reglas que en el gateway (correo coordinado con Supabase Auth, último administrador, QE con analistas vigentes, auditoría sin secretos).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-F09#3, E1-B07#2, E1-B07#3, E1-B12#1, E1-B12#3]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActualizacionUsuario'
+      responses:
+        '200':
+          description: Usuario actualizado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Usuario'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '409':
+          description: Conflicto con el estado actual.
+          x-codigos: [CORREO_DUPLICADO, ULTIMO_ADMINISTRADOR, RELACIONES_INCOMPATIBLES]
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorRelacionesIncompatibles'
+                  - $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+        '503':
+          $ref: '#/components/responses/ProveedorIdentidadNoDisponible'
+
+  /v1/usuarios/{id}/rol:
+    parameters:
+      - $ref: '#/components/parameters/UsuarioIdPath'
+    put:
+      operationId: cambiarRolUsuario
+      tags: [Usuarios]
+      summary: Asignar o cambiar el rol de un usuario
+      description: |
+        Mismas reglas que en el gateway: catálogo cerrado (400), último
+        administrador, relaciones incompatibles (D40, D43) y cambio
+        atómico (D42). Todo en una transacción con bloqueo de
+        la fila del usuario (`SELECT … FOR UPDATE`).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-F09#3, E1-F11#2, E1-B08#1, E1-B08#2, E1-B08#3, E1-B12#1, E7-F07#1, E7-B01#1, E7-B01#2, E7-B01#3, E7-B02#3]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CambioRol'
+      responses:
+        '200':
+          description: Rol vigente del usuario.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Usuario'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '409':
+          description: Último administrador o relaciones incompatibles.
+          x-codigos: [ULTIMO_ADMINISTRADOR, RELACIONES_INCOMPATIBLES]
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorRelacionesIncompatibles'
+                  - $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/roles:
+    get:
+      operationId: listarRoles
+      tags: [Catálogos]
+      summary: Catálogo de roles
+      description: Los 5 roles de D28 con su nombre visible, en el orden del selector (E7-B01-T01).
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E7-F07#1, E7-B01#1]
+      responses:
+        '200':
+          description: Catálogo de roles.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ListaRoles'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/analistas/{id}/supervisor:
+    parameters:
+      - $ref: '#/components/parameters/AnalistaIdPath'
+    put:
+      operationId: asignarSupervisor
+      tags: [Supervisión]
+      summary: Asignar o cambiar el QE supervisor de un analista
+      description: |
+        Mismas reglas que en el gateway. Implementación obligatoria: cierre de
+        la relación anterior y alta de la nueva en una transacción, respaldadas
+        por un índice único parcial sobre `analista_id WHERE hasta IS NULL`.
+        La semilla la usa con `credencialServicio`.
+      x-roles: [ADMINISTRADOR, SERVICIO]
+      x-hdu: [E1-F10#1, E1-F10#2, E1-B09#1, E1-B09#2, E1-B09#3, E1-B12#1, E1-B12#2, E7-B02#3]
+      security:
+        - sesionSupabase: []
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AsignacionSupervisor'
+      responses:
+        '200':
+          description: Relación vigente y, si hubo cambio, la anterior finalizada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCambioSupervision'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '422':
+          description: Roles o estados incompatibles, o falta el motivo.
+          x-codigos: [SUPERVISION_INVALIDA, MOTIVO_REQUERIDO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/analistas/{id}/supervision/historial:
+    parameters:
+      - $ref: '#/components/parameters/AnalistaIdPath'
+    get:
+      operationId: obtenerHistorialSupervision
+      tags: [Supervisión]
+      summary: Historial de supervisores de un analista
+      description: Relaciones vigente y finalizadas con fechas y motivos, en orden cronológico.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-F10#3, E1-B12#2]
+      responses:
+        '200':
+          description: Historial.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistorialSupervision'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/auditoria:
+    get:
+      operationId: listarAuditoria
+      tags: [Auditoría]
+      summary: Consultar registros de auditoría
+      description: Más recientes primero. Nunca incluye contraseñas ni tokens.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E1-B12#1, E1-B12#2, E1-B12#3, E2-B04#1, E2-B04#2]
+      parameters:
+        - name: entidad
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [USUARIO, SUPERVISION, HDU]
+        - name: entidadId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - name: desde
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: hasta
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPagina'
+      responses:
+        '200':
+          description: Página de registros.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginaAuditoria'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/catalogos/celulas:
+    get:
+      operationId: listarCelulas
+      tags: [Catálogos]
+      summary: Células
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E2-F01#1, E2-F03#1, E7-F06#2, E7-F07#1]
+      responses:
+        '200':
+          description: Células ordenadas por nombre.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListaCelulas'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/catalogos/personas:
+    get:
+      operationId: listarPersonas
+      tags: [Catálogos]
+      summary: Personas por rol
+      description: |
+        Usuarios por rol, ordenados por nombre, para elegir al QE de una
+        reasignación (D54). Solo el Administrador, porque trae correos. Por
+        defecto solo activos. E5 (D120): es también el catálogo de «QE
+        responsable por defecto» de la configuración de Jira
+        (`?rol=QE&activo=true`); no se agrega otro. Consulta de Jira (D147):
+        `supervisorId=<qeId>` devuelve los Analistas QA **activos del equipo
+        vigente** de ese QE (selector de analista de la consulta); implica
+        `rol=ANALISTA_QA` (otro `rol` → 400) y `activo=true`. Un QE sin
+        analistas → 200 con `items: []` (es el dato real: «Este QE no tiene
+        analistas en su equipo»). Un `supervisorId` que no es QE activo → 422
+        `QE_INVALIDO`.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E7-B05#1, E5-F01#1, E5-F05#4, E5-B05#4, E5-F07#1, E5-F07#3]
+      parameters:
+        - name: supervisorId
+          in: query
+          required: false
+          schema:
+            $ref: './comun.v1.yaml#/components/schemas/Uuid'
+        - name: rol
+          in: query
+          required: false
+          schema:
+            $ref: './comun.v1.yaml#/components/schemas/Rol'
+        - name: activo
+          in: query
+          required: false
+          description: 'Por defecto `true`.'
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Personas.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ListaPersonas'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '422':
+          description: '`QE_INVALIDO`: `supervisorId` no es un QE activo (D147).'
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/catalogos/sprints:
+    get:
+      operationId: listarSprints
+      tags: [Catálogos]
+      summary: Sprints
+      description: 'E5 (D120). Cada sprint trae `celulaId` y el filtro opcional `celulaId` deja solo los de esa célula. Sin el filtro, la respuesta es la certificada más ese campo. D225: al leer, cada célula sin un sprint vigente (fin ≥ hoy, en America/Santiago) recibe los que quedan del calendario del año: 26 sprints de dos semanas, de lunes a domingo, desde el primer lunes de enero, con nombre «Sprint AAAA.NN · Célula»; si el año ya no tiene, los del siguiente.'
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E2-F01#1, E2-F03#1, E7-F06#2, E5-F01#1]
+      parameters:
+        - name: celulaId
+          in: query
+          required: false
+          schema:
+            $ref: './comun.v1.yaml#/components/schemas/Uuid'
+      responses:
+        '200':
+          description: Sprints ordenados por fecha de inicio.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListaSprints'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/hdu:
+    get:
+      operationId: listarHdu
+      tags: [HDU]
+      summary: Listar HDU del ámbito del usuario
+      description: |
+        Ámbito por rol aplicado antes de los filtros, igual que en el gateway
+        (E2-B03, E7-B02); el Auditor, todas.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E2-F03#1, E2-F03#2, E2-F03#3, E2-B03#1, E2-B03#2, E2-B03#3, E7-B02#2]
+      parameters:
+        - name: celulaId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - name: sprintId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - name: estado
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/EstadoHdu'
+        - $ref: '#/components/parameters/Pagina'
+        - $ref: '#/components/parameters/TamanoPagina'
+      responses:
+        '200':
+          description: Página de HDU del ámbito.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginaHdu'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+    post:
+      operationId: crearHdu
+      tags: [HDU]
+      summary: Registrar una HDU
+      description: Mismas reglas que en el gateway. Código único con índice sobre `lower(codigo)`.
+      x-roles: [QE]
+      x-hdu: [E2-F01#1, E2-F01#2, E2-F01#3, E2-B01#1, E2-B01#2, E2-B01#3, E7-B02#3]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NuevaHdu'
+      responses:
+        '201':
+          description: HDU creada en `PENDIENTE`.
+          headers:
+            Location:
+              description: '`/v1/hdu/{id}`'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HduDetalleBase'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '409':
+          description: Código duplicado.
+          x-codigos: [CODIGO_HDU_DUPLICADO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Célula o sprint inexistentes.
+          x-codigos: [CATALOGO_INVALIDO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/hdu/{id}:
+    parameters:
+      - $ref: '#/components/parameters/HduIdPath'
+    get:
+      operationId: obtenerHdu
+      tags: [HDU]
+      summary: Detalle de una HDU (sin checklist)
+      description: Fuera de ámbito, o inexistente para QE y Analista QA, → 403. Inexistente para Administrador o Auditor → 404. El gateway agrega el bloque `checklist`. Para el Auditor, `permisos` y `transicionesPermitidas` vienen en `false` y vacío (D39). Desde E5 (D108, D124) trae además `descripcion`, `origen`, `claveExterna` y `urlExterna`.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E1-B02#2, E2-F04#1, E2-F04#2, E2-B03#1, E2-B03#2, E7-B02#2, E5-F02#1, E5-B02#1, E5-F07#5]
+      responses:
+        '200':
+          description: Detalle de la HDU.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HduDetalleBase'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/hdu/{id}/analista:
+    parameters:
+      - $ref: '#/components/parameters/HduIdPath'
+    put:
+      operationId: asignarAnalistaHdu
+      tags: [HDU]
+      summary: Asignar o reasignar el analista de una HDU
+      description: |
+        Mismas reglas que en el gateway. Con `credencialServicio` se valida
+        el equipo del QE responsable de la HDU, como si asignara ese QE.
+      x-roles: [QE, ADMINISTRADOR, SERVICIO]
+      x-hdu: [E2-F02#1, E2-F02#2, E2-F02#3, E2-B04#2, E7-B02#3]
+      security:
+        - sesionSupabase: []
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AsignacionAnalista'
+      responses:
+        '200':
+          description: Resultado de la asignación.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoAsignacion'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '409':
+          description: La HDU está cerrada.
+          x-codigos: [HDU_CERRADA]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Analista no válido, fuera del equipo, o falta el motivo.
+          x-codigos: [ANALISTA_INVALIDO, ANALISTA_FUERA_DE_EQUIPO, MOTIVO_REQUERIDO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/hdu/{id}/qe-responsable:
+    parameters:
+      - $ref: '#/components/parameters/HduIdPath'
+    put:
+      operationId: reasignarQeResponsableHdu
+      tags: [HDU]
+      summary: Reasignar el QE responsable de una HDU
+      description: |
+        Solo el Administrador (D54); el QE —también el responsable—, el
+        analista y el Auditor reciben 403. Permite liberar a un QE
+        antes de cambiarle el rol (resuelve `hduAbiertas` del 409 de D43).
+
+        - `qeResponsableId` debe ser un usuario activo con rol QE
+          (422 `QE_INVALIDO`). `motivo` es obligatorio (3 a 500 caracteres).
+        - HDU `CERRADA`: 409 `HDU_CERRADA`. HDU inexistente: 404.
+        - Mismo QE: 200 con `cambio: false`, sin historial ni auditoría.
+        - Con cambio, en una transacción: actualiza el QE responsable, agrega
+          el evento `QE_RESPONSABLE` al historial de la HDU y audita
+          `REASIGNAR_QE_RESPONSABLE` con antes, después, motivo y actor. La
+          reasignación no modifica el analista ni la supervisión.
+      x-roles: [ADMINISTRADOR]
+      x-hdu: [E7-B05#1, E7-B05#2, E7-B05#3]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './comun.v1.yaml#/components/schemas/ReasignacionQeResponsable'
+      responses:
+        '200':
+          description: Resultado de la reasignación.
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ResultadoReasignacionQe'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '409':
+          description: La HDU está cerrada.
+          x-codigos: [HDU_CERRADA]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: El destino no es un QE activo, o el motivo está en blanco.
+          x-codigos: [QE_INVALIDO, MOTIVO_REQUERIDO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/hdu/{id}/estado:
+    parameters:
+      - $ref: '#/components/parameters/HduIdPath'
+    post:
+      operationId: cambiarEstadoHdu
+      tags: [HDU]
+      summary: Cambiar el estado de una HDU
+      description: |
+        Mismas reglas que en el gateway. Para `CERRADA` llama a
+        `GET /v1/hdu/{id}/checklist` de Certificaciones propagando
+        `Authorization` y `x-trace-id`, con 2 s de tiempo límite
+        (`CERTIFICACIONES_TIMEOUT_MS`). Con `credencialServicio` no puede pedir
+        `CERRADA`.
+
+        E4 (D60, D77): con el checklist completo llama a
+        `GET /v1/interno/hdu/{hduId}/impedimentos/abiertos` de Impedimentos
+        (2 s, `IMPEDIMENTOS_TIMEOUT_MS`). `total > 0` → 409 `HDU_BLOQUEADA`
+        con la lista; sin respuesta → 503 `SERVICIO_NO_DISPONIBLE`
+        («No pudimos verificar los impedimentos de la HDU»). La HDU no cambia.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, SERVICIO]
+      x-hdu: [E2-F04#3, E2-B02#1, E2-B02#2, E2-B02#3, E2-B04#1, E7-B02#3, E4-B02#2]
+      security:
+        - sesionSupabase: []
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SolicitudCambioEstado'
+      responses:
+        '200':
+          description: Transición aceptada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCambioEstado'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '409':
+          description: Transición inválida o cierre rechazado.
+          x-codigos: [TRANSICION_INVALIDA, CHECKLIST_INCOMPLETO, CHECKLIST_NO_DISPONIBLE, HDU_BLOQUEADA]
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorTransicionInvalida'
+                  - $ref: '#/components/schemas/ErrorCierreRechazado'
+                  - $ref: './comun.v1.yaml#/components/schemas/ErrorHduBloqueada'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+        '503':
+          description: Impedimentos no respondió al verificar el cierre (D60).
+          x-codigos: [SERVICIO_NO_DISPONIBLE]
+          content:
+            application/json:
+              schema:
+                $ref: './comun.v1.yaml#/components/schemas/ErrorImpedimentosNoVerificables'
+
+  /v1/hdu/{id}/historial:
+    parameters:
+      - $ref: '#/components/parameters/HduIdPath'
+    get:
+      operationId: obtenerHistorialHdu
+      tags: [HDU]
+      summary: Historial de estados y asignaciones de una HDU
+      description: Mismo acceso que el detalle. Orden cronológico ascendente.
+      x-roles: [ADMINISTRADOR, QE, ANALISTA_QA, AUDITOR]
+      x-hdu: [E2-B04#1, E2-B04#2, E2-B04#3, E7-B02#2, E7-F06#1]
+      responses:
+        '200':
+          description: Historial.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistorialHdu'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/carga/usuarios:
+    post:
+      operationId: cargarUsuario
+      tags: [Carga semilla]
+      summary: Alta idempotente de un usuario de demo
+      description: |
+        Idempotente por correo: si existe responde 200 con `creado: false` y
+        no cambia nada, ni la contraseña. Si no existe, crea la cuenta en
+        Supabase Auth con `contrasenaInicial` y correo confirmado, y el
+        registro con `activo` según el cuerpo. Soporta las condiciones previas
+        de la semilla; no cubre escenarios por sí misma.
+      x-roles: [SERVICIO]
+      x-hdu: []
+      security:
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CargaUsuario'
+      responses:
+        '200':
+          description: Ya existía; sin cambios.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaUsuario'
+        '201':
+          description: Creado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaUsuario'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+        '503':
+          $ref: '#/components/responses/ProveedorIdentidadNoDisponible'
+
+  /v1/interno/carga/celulas:
+    post:
+      operationId: cargarCelula
+      tags: [Carga semilla]
+      summary: Alta idempotente de una célula
+      description: Idempotente por nombre, sin distinguir mayúsculas.
+      x-roles: [SERVICIO]
+      x-hdu: []
+      security:
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CargaCelula'
+      responses:
+        '200':
+          description: Ya existía.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaCelula'
+        '201':
+          description: Creada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaCelula'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/carga/sprints:
+    post:
+      operationId: cargarSprint
+      tags: [Carga semilla]
+      summary: Alta idempotente de un sprint
+      description: |
+        Idempotente por nombre, sin distinguir mayúsculas. `fin` anterior a `inicio` → 400.
+        El sprint pertenece a una célula (modelo de datos: Sprint.id_celula) y su estado se
+        deduce de las fechas.
+      x-roles: [SERVICIO]
+      x-hdu: []
+      security:
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CargaSprint'
+      responses:
+        '200':
+          description: Ya existía.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaSprint'
+        '201':
+          description: Creado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaSprint'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '422':
+          description: La célula indicada no existe.
+          x-codigos: [CATALOGO_INVALIDO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/carga/hdu/{id}/sprint:
+    parameters:
+      - $ref: '#/components/parameters/HduIdPath'
+    put:
+      operationId: cargarSprintHdu
+      tags: [Carga semilla]
+      summary: Fijar el sprint vigente de una HDU (semilla E4)
+      description: |
+        E4 (D88). Para el fixture de riesgo, que necesita HDU en sprints con
+        distintas fechas de fin. Cierra la fila vigente de `historia_sprint`
+        y abre una con el sprint indicado; el mismo sprint → 200 sin cambios.
+        El sprint debe ser de la célula de la HDU (422 `CATALOGO_INVALIDO`).
+        No audita ni toca el historial de la HDU. 403 si
+        `PERMITIR_CARGA_SEMILLA` no es `true`.
+      x-roles: [SERVICIO]
+      x-hdu: []
+      security:
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sprintId]
+              additionalProperties: false
+              properties:
+                sprintId:
+                  $ref: './comun.v1.yaml#/components/schemas/Uuid'
+      responses:
+        '200':
+          description: Sprint vigente fijado.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cambio, hduId, sprintId]
+                additionalProperties: false
+                properties:
+                  cambio:
+                    type: boolean
+                  hduId:
+                    $ref: './comun.v1.yaml#/components/schemas/Uuid'
+                  sprintId:
+                    $ref: './comun.v1.yaml#/components/schemas/Uuid'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '404':
+          $ref: '#/components/responses/NoEncontrado'
+        '422':
+          description: El sprint no existe o no es de la célula de la HDU.
+          x-codigos: [CATALOGO_INVALIDO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+  /v1/interno/carga/hdu:
+    post:
+      operationId: cargarHdu
+      tags: [Carga semilla]
+      summary: Alta idempotente de una HDU con su QE responsable
+      description: |
+        Idempotente por código: si existe responde 200 con `creado: false` y no
+        cambia nada. Crea en `PENDIENTE` sin analista; la semilla asigna
+        analista y avanza estados con las operaciones normales.
+      x-roles: [SERVICIO]
+      x-hdu: []
+      security:
+        - credencialServicio: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CargaHdu'
+      responses:
+        '200':
+          description: Ya existía.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaHdu'
+        '201':
+          description: Creada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResultadoCargaHdu'
+        '400':
+          $ref: '#/components/responses/Validacion'
+        '401':
+          $ref: '#/components/responses/NoAutenticado'
+        '403':
+          $ref: '#/components/responses/AccesoDenegado'
+        '422':
+          description: Célula o sprint inexistentes, o QE responsable no válido.
+          x-codigos: [CATALOGO_INVALIDO, QE_INVALIDO]
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/ErrorInterno'
+
+components:
+  securitySchemes:
+    sesionSupabase:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token de Supabase Auth del usuario, propagado por el gateway o por otro servicio.
+    credencialServicio:
+      type: apiKey
+      in: header
+      name: X-Q360-Servicio-Token
+      description: |
+        Credencial de servicio a servicio (ADR 0007). Cada servicio llamador
+        tiene su propio secreto en `.env`; en esta corrida solo
+        `integraciones`. El actor auditado es `{tipo: SERVICIO, id:
+        integraciones}`. El gateway descarta esta cabecera si llega desde
+        afuera. Las rutas `/v1/interno/carga/*` responden 403 si
+        `PERMITIR_CARGA_SEMILLA` no es `true`.
+
+  parameters:
+    AnalistaIdQuery:
+      name: analistaId
+      in: query
+      required: false
+      description: Opcional para Analista QA (solo su propio id); obligatorio para Administrador.
+      schema:
+        $ref: './comun.v1.yaml#/components/schemas/Uuid'
+    Pagina: {$ref: './comun.v1.yaml#/components/parameters/Pagina'}
+    TamanoPagina: {$ref: './comun.v1.yaml#/components/parameters/TamanoPagina'}
+    UsuarioIdPath: {$ref: './comun.v1.yaml#/components/parameters/UsuarioIdPath'}
+    AnalistaIdPath: {$ref: './comun.v1.yaml#/components/parameters/AnalistaIdPath'}
+    HduIdPath: {$ref: './comun.v1.yaml#/components/parameters/HduIdPath'}
+    TamanoPaginaBandeja: {$ref: './comun.v1.yaml#/components/parameters/TamanoPaginaBandeja'}
+    FiltroCelula: {$ref: './comun.v1.yaml#/components/parameters/FiltroCelula'}
+    FiltroSprint: {$ref: './comun.v1.yaml#/components/parameters/FiltroSprint'}
+    FiltroEstadoHdu: {$ref: './comun.v1.yaml#/components/parameters/FiltroEstadoHdu'}
+    FiltroQe: {$ref: './comun.v1.yaml#/components/parameters/FiltroQe'}
+    FiltroAnalista: {$ref: './comun.v1.yaml#/components/parameters/FiltroAnalista'}
+    FiltroBusqueda: {$ref: './comun.v1.yaml#/components/parameters/FiltroBusqueda'}
+    FiltroDesde: {$ref: './comun.v1.yaml#/components/parameters/FiltroDesde'}
+    FiltroHasta: {$ref: './comun.v1.yaml#/components/parameters/FiltroHasta'}
+    Orden: {$ref: './comun.v1.yaml#/components/parameters/Orden'}
+
+  schemas:
+    Salud:
+      type: object
+      required: [estado]
+      additionalProperties: false
+      properties:
+        estado:
+          type: string
+          const: ok
+    ResolucionAcceso:
+      type: object
+      required: [usuarioId, rol, activo, ambito]
+      additionalProperties: false
+      properties:
+        usuarioId:
+          $ref: './comun.v1.yaml#/components/schemas/Uuid'
+        rol:
+          $ref: './comun.v1.yaml#/components/schemas/Rol'
+        activo:
+          type: boolean
+        ambito:
+          type: object
+          required: [qeSupervisorId, analistasSupervisadosIds]
+          additionalProperties: false
+          properties:
+            qeSupervisorId:
+              description: QE vigente si el rol es `ANALISTA_QA`; si no, `null`.
+              oneOf:
+                - $ref: './comun.v1.yaml#/components/schemas/Uuid'
+                - type: 'null'
+            analistasSupervisadosIds:
+              type: array
+              description: Analistas vigentes si el rol es `QE`; si no, vacío.
+              items:
+                $ref: './comun.v1.yaml#/components/schemas/Uuid'
+
+    CargaUsuario:
+      type: object
+      required: [nombre, correo, rol, contrasenaInicial]
+      additionalProperties: false
+      properties:
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 120
+        correo:
+          type: string
+          format: email
+          maxLength: 150
+        rol:
+          $ref: './comun.v1.yaml#/components/schemas/Rol'
+        activo:
+          type: boolean
+          default: true
+        contrasenaInicial:
+          type: string
+          writeOnly: true
+          minLength: 12
+          maxLength: 72
+          description: Solo para cuentas de demo locales. Se envía a Supabase Auth y nunca se guarda ni se audita.
+    ResultadoCargaUsuario:
+      type: object
+      required: [creado, usuario]
+      additionalProperties: false
+      properties:
+        creado:
+          type: boolean
+        usuario:
+          $ref: './comun.v1.yaml#/components/schemas/Usuario'
+    CargaCelula:
+      type: object
+      required: [nombre]
+      additionalProperties: false
+      properties:
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 80
+    ResultadoCargaCelula:
+      type: object
+      required: [creado, celula]
+      additionalProperties: false
+      properties:
+        creado:
+          type: boolean
+        celula:
+          $ref: './comun.v1.yaml#/components/schemas/CatalogoRef'
+    CargaSprint:
+      type: object
+      required: [nombre, inicio, fin, celulaId]
+      additionalProperties: false
+      properties:
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 80
+        inicio:
+          $ref: './comun.v1.yaml#/components/schemas/Fecha'
+        fin:
+          $ref: './comun.v1.yaml#/components/schemas/Fecha'
+          description: Igual o posterior a `inicio`; si no, 400.
+        celulaId:
+          $ref: './comun.v1.yaml#/components/schemas/Uuid'
+          description: Célula dueña del sprint; si no existe, 422 `CATALOGO_INVALIDO`.
+    ResultadoCargaSprint:
+      type: object
+      required: [creado, sprint]
+      additionalProperties: false
+      properties:
+        creado:
+          type: boolean
+        sprint:
+          $ref: './comun.v1.yaml#/components/schemas/Sprint'
+    CargaHdu:
+      type: object
+      required: [codigo, titulo, celulaId, sprintId, prioridad, qeResponsableId]
+      additionalProperties: false
+      properties:
+        codigo:
+          type: string
+          minLength: 1
+          maxLength: 40
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$'
+        titulo:
+          type: string
+          minLength: 1
+          maxLength: 200
+        celulaId:
+          $ref: './comun.v1.yaml#/components/schemas/Uuid'
+        sprintId:
+          $ref: './comun.v1.yaml#/components/schemas/Uuid'
+        prioridad:
+          $ref: './comun.v1.yaml#/components/schemas/PrioridadHdu'
+        qeResponsableId:
+          $ref: './comun.v1.yaml#/components/schemas/Uuid'
+    ResultadoCargaHdu:
+      type: object
+      required: [creado, hdu]
+      additionalProperties: false
+      properties:
+        creado:
+          type: boolean
+        hdu:
+          $ref: './comun.v1.yaml#/components/schemas/HduDetalleBase'
+
+    # Alias de esquemas comunes
+    Uuid: {$ref: './comun.v1.yaml#/components/schemas/Uuid'}
+    Rol: {$ref: './comun.v1.yaml#/components/schemas/Rol'}
+    EstadoHdu: {$ref: './comun.v1.yaml#/components/schemas/EstadoHdu'}
+    Error: {$ref: './comun.v1.yaml#/components/schemas/Error'}
+    ErrorTransicionInvalida: {$ref: './comun.v1.yaml#/components/schemas/ErrorTransicionInvalida'}
+    ErrorCierreRechazado: {$ref: './comun.v1.yaml#/components/schemas/ErrorCierreRechazado'}
+    ErrorRelacionesIncompatibles: {$ref: './comun.v1.yaml#/components/schemas/ErrorRelacionesIncompatibles'}
+    Perfil: {$ref: './comun.v1.yaml#/components/schemas/Perfil'}
+    AccesoHdu: {$ref: './comun.v1.yaml#/components/schemas/AccesoHdu'}
+    ListaHduResponsable: {$ref: './comun.v1.yaml#/components/schemas/ListaHduResponsable'}
+    ResumenEquipoQe: {$ref: './comun.v1.yaml#/components/schemas/ResumenEquipoQe'}
+    ResumenHduQe: {$ref: './comun.v1.yaml#/components/schemas/ResumenHduQe'}
+    ResumenSupervisorQa: {$ref: './comun.v1.yaml#/components/schemas/ResumenSupervisorQa'}
+    ResumenHduQa: {$ref: './comun.v1.yaml#/components/schemas/ResumenHduQa'}
+    ResumenUsuariosAdmin: {$ref: './comun.v1.yaml#/components/schemas/ResumenUsuariosAdmin'}
+    ResumenSupervisionAdmin: {$ref: './comun.v1.yaml#/components/schemas/ResumenSupervisionAdmin'}
+    EquipoQe: {$ref: './comun.v1.yaml#/components/schemas/EquipoQe'}
+    ListaAnalistasAsignables: {$ref: './comun.v1.yaml#/components/schemas/ListaAnalistasAsignables'}
+    Usuario: {$ref: './comun.v1.yaml#/components/schemas/Usuario'}
+    PaginaUsuarios: {$ref: './comun.v1.yaml#/components/schemas/PaginaUsuarios'}
+    NuevoUsuario: {$ref: './comun.v1.yaml#/components/schemas/NuevoUsuario'}
+    ActualizacionUsuario: {$ref: './comun.v1.yaml#/components/schemas/ActualizacionUsuario'}
+    CambioRol: {$ref: './comun.v1.yaml#/components/schemas/CambioRol'}
+    AsignacionSupervisor: {$ref: './comun.v1.yaml#/components/schemas/AsignacionSupervisor'}
+    ResultadoCambioSupervision: {$ref: './comun.v1.yaml#/components/schemas/ResultadoCambioSupervision'}
+    HistorialSupervision: {$ref: './comun.v1.yaml#/components/schemas/HistorialSupervision'}
+    PaginaAuditoria: {$ref: './comun.v1.yaml#/components/schemas/PaginaAuditoria'}
+    ListaCelulas: {$ref: './comun.v1.yaml#/components/schemas/ListaCelulas'}
+    ListaSprints: {$ref: './comun.v1.yaml#/components/schemas/ListaSprints'}
+    PaginaHdu: {$ref: './comun.v1.yaml#/components/schemas/PaginaHdu'}
+    NuevaHdu: {$ref: './comun.v1.yaml#/components/schemas/NuevaHdu'}
+    HduDetalleBase: {$ref: './comun.v1.yaml#/components/schemas/HduDetalleBase'}
+    AsignacionAnalista: {$ref: './comun.v1.yaml#/components/schemas/AsignacionAnalista'}
+    ResultadoAsignacion: {$ref: './comun.v1.yaml#/components/schemas/ResultadoAsignacion'}
+    SolicitudCambioEstado: {$ref: './comun.v1.yaml#/components/schemas/SolicitudCambioEstado'}
+    ResultadoCambioEstado: {$ref: './comun.v1.yaml#/components/schemas/ResultadoCambioEstado'}
+    HistorialHdu: {$ref: './comun.v1.yaml#/components/schemas/HistorialHdu'}
+
+  responses:
+    Validacion: {$ref: './comun.v1.yaml#/components/responses/Validacion'}
+    NoAutenticado: {$ref: './comun.v1.yaml#/components/responses/NoAutenticado'}
+    AccesoDenegado: {$ref: './comun.v1.yaml#/components/responses/AccesoDenegado'}
+    NoEncontrado: {$ref: './comun.v1.yaml#/components/responses/NoEncontrado'}
+    ErrorInterno: {$ref: './comun.v1.yaml#/components/responses/ErrorInterno'}
+    ServicioNoDisponible: {$ref: './comun.v1.yaml#/components/responses/ServicioNoDisponible'}
+    ProveedorIdentidadNoDisponible: {$ref: './comun.v1.yaml#/components/responses/ProveedorIdentidadNoDisponible'}
+    ExportacionCsv: {$ref: './comun.v1.yaml#/components/responses/ExportacionCsv'}
+    ExportacionExcedeLimite: {$ref: './comun.v1.yaml#/components/responses/ExportacionExcedeLimite'}

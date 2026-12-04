@@ -82,3 +82,19 @@ Proyecto académico
 Proyecto desarrollado como parte de la asignatura Capstone de Ingeniería en Informática.
 
 El objetivo del proyecto es desarrollar una plataforma web orientada al seguimiento y visualización del estado de certificaciones QA mediante dashboards de gestión.
+
+## Versión final del proyecto — Quality360
+
+La versión definitiva de Quality360 se encuentra disponible en la carpeta **Aplicacion-final**, que contiene el código fuente, la arquitectura implementada, los servicios backend, el frontend, las configuraciones de infraestructura y las pruebas automatizadas.
+
+### Accesos al proyecto
+
+- [Aplicación desplegada en Vercel](https://quality360-one.vercel.app/login)
+- [Código fuente de la versión final](./Aplicacion-final/)
+- [Repositorio de desarrollo original](https://github.com/MatMateDev/Quality360)
+
+### Consideraciones
+
+- La carpeta `backend` corresponde al prototipo desarrollado en etapas anteriores.
+- Las carpetas Fase 1, Fase 2 y Fase 3 conservan la documentación y las evidencias académicas del proyecto.
+- El historial original del desarrollo y las ejecuciones de integración continua se mantienen disponibles en el repositorio de desarrollo.
